@@ -326,9 +326,13 @@ export default function ClientView({ filter, entitySel, techSel }: Props) {
             </Card>
           </div>
 
-          {/* ---------- 2. detalhe ---------- */}
+          {/* ---------- 2. chamados em aberto ---------- */}
+          <h3 className="pf-sec"><span>2</span>Chamados em aberto por cliente</h3>
+          <OpenList rows={rows.filter(r => r.t.inBacklog)} who={who} now={new Date(rep.generatedAtUtc).getTime()} onPick={e => pick(e, 'overdue')} />
+
+          {/* ---------- 3. detalhe ---------- */}
           <div ref={detailRef} className="tr-anchor" />
-          <h3 className="pf-sec"><span>2</span>Detalhe do cliente
+          <h3 className="pf-sec"><span>3</span>Detalhe do cliente
             <select className="tr-pick" value={client?.entity ?? ''} onChange={e => setPicked(e.target.value)} aria-label="Cliente">
               {[...clients].sort((a, b) => shortEntity(a.entity).localeCompare(shortEntity(b.entity), 'pt-BR')).map(c => <option key={c.entity} value={c.entity}>{shortEntity(c.entity)} ({c.rows.length})</option>)}
             </select>
@@ -508,6 +512,156 @@ const HINTS: Record<ListKey, (d: number, a: number, s: number) => string> = {
   reopened: () => 'Tickets com solução recusada (reabertos) no período.',
   dups: () => `Marcados: cancelados por duplicidade. Possíveis: mesmo requerente, títulos parecidos e abertos com até ${DUP_WINDOW_H} h de diferença, ainda não tratados como duplicados.`,
   recurring: () => `Mesmo problema (categoria a partir do 2º nível) em ${RECUR_MIN} ou mais tickets abertos no período.`,
+}
+
+/* ---------- chamados em aberto por cliente ---------- */
+type SlaMark = 'estourado' | 'pausado' | 'ok' | 'sem'
+interface OpenSla { ttr: SlaMark; tto: SlaMark | 'cumprido'; ttrLateH: number; ttoLateH: number; bad: boolean }
+
+/** Situação do SLA de um ticket da fila. Pendente: o ITSM pausa o prazo (mesma regra do Board). */
+function slaOf(t: ClientTicket, now: number): OpenSla {
+  const paused = t.status === 4
+  const ttrDue = ms(t.ttrDueUtc), ttoDue = ms(t.ttoDueUtc)
+  const taken = (t.takeDelaySec ?? 0) > 0 || t.techIds.length > 0
+  const ttr: SlaMark = ttrDue === null ? 'sem' : ttrDue >= now ? 'ok' : paused ? 'pausado' : 'estourado'
+  let tto: OpenSla['tto']
+  if (ttoDue === null) tto = 'sem'
+  else if (taken) tto = t.ttoLate ? 'estourado' : 'cumprido'
+  else tto = ttoDue >= now ? 'ok' : paused ? 'pausado' : 'estourado'
+  const ttrLateH = ttr === 'estourado' ? (now - ttrDue!) / H : 0
+  const ttoLateH = tto === 'estourado' && !taken ? (now - ttoDue!) / H : 0
+  return { ttr, tto, ttrLateH, ttoLateH, bad: ttr === 'estourado' || tto === 'estourado' }
+}
+
+type OpenSort = 'sla' | 'id' | 'title' | 'status' | 'tech' | 'opened' | 'updated' | 'tto' | 'ttr'
+
+function OpenList({ rows, who, now, onPick }: { rows: Row[]; who: (ids: number[]) => string; now: number; onPick: (entity: string) => void }) {
+  const [onlyBad, setOnlyBad] = useState(false)
+  const [sort, setSort] = useState<{ key: OpenSort; desc: boolean }>({ key: 'sla', desc: true })
+  const [closed, setClosed] = useState<Set<string>>(new Set())
+
+  const items = useMemo(() => rows.map(r => ({ r, s: slaOf(r.t, now) })), [rows, now])
+  const val = useCallback((x: { r: Row; s: OpenSla }): number | string => {
+    const t = x.r.t
+    switch (sort.key) {
+      case 'sla': return (x.s.bad ? 1e7 : 0) + Math.max(x.s.ttrLateH, x.s.ttoLateH) + (x.s.ttr === 'pausado' ? 1 : 0)
+      case 'id': return t.id
+      case 'title': return t.title.toLowerCase()
+      case 'status': return t.status
+      case 'tech': return t.techIds.length ? who(t.techIds).toLowerCase() : ''
+      case 'opened': return ms(t.openedAtUtc) ?? 0
+      case 'updated': return ms(t.updatedAtUtc) ?? 0
+      case 'tto': return ms(t.ttoDueUtc) ?? Number.MAX_SAFE_INTEGER
+      case 'ttr': return ms(t.ttrDueUtc) ?? Number.MAX_SAFE_INTEGER
+    }
+  }, [sort.key, who])
+
+  const groups = useMemo(() => {
+    const by = new Map<string, { r: Row; s: OpenSla }[]>()
+    for (const x of items) { const l = by.get(x.r.entity); if (l) l.push(x); else by.set(x.r.entity, [x]) }
+    return [...by.entries()].map(([entity, all]) => {
+      const shown = (onlyBad ? all.filter(x => x.s.bad) : all).sort((a, b) => { const p = val(a), q = val(b); const d = p < q ? -1 : p > q ? 1 : 0; return sort.desc ? -d : d })
+      return { entity, all, shown, bad: all.filter(x => x.s.bad).length, paused: all.filter(x => x.s.ttr === 'pausado' || x.s.tto === 'pausado').length }
+    }).filter(g => g.shown.length).sort((a, b) => b.bad - a.bad || b.all.length - a.all.length)
+  }, [items, onlyBad, val, sort.desc])
+
+  const totalBad = items.filter(x => x.s.bad).length
+  const sortBy = (key: OpenSort) => setSort(s => ({ key, desc: s.key === key ? !s.desc : key === 'sla' }))
+  const toggle = (e: string) => setClosed(c => { const n = new Set(c); if (n.has(e)) n.delete(e); else n.add(e); return n })
+  const since = (iso: string | null) => (iso ? `há ${formatDuration((now - (ms(iso) ?? now)) / H)}` : '')
+
+  const exportCsv = () => {
+    const esc = (s: string | number | null | undefined) => `"${String(s ?? '').replace(/"/g, '""')}"`
+    const lbl = (m: string) => ({ estourado: 'Estourado', pausado: 'Pausado (pendente)', ok: 'No prazo', sem: 'Sem SLA', cumprido: 'Cumprido' } as Record<string, string>)[m] ?? m
+    const lines = [['Cliente', 'Ticket', 'Título', 'Status', 'Técnico(s)', 'Requerente', 'Abertura', 'Última atualização', 'Prazo de atendimento', 'SLA de atendimento', 'Prazo de solução', 'SLA de solução', 'Estourado há (h)', 'Link'].map(esc).join(';')]
+    for (const g of groups) for (const { r, s } of g.shown) {
+      const t = r.t
+      lines.push([shortEntity(g.entity), t.id, t.title, t.statusLabel, t.techIds.length ? who(t.techIds) : 'sem técnico', who(t.requesterIds), formatDate(t.openedAtUtc), formatDate(t.updatedAtUtc),
+        formatDate(t.ttoDueUtc), lbl(s.tto), formatDate(t.ttrDueUtc), lbl(s.ttr), s.bad ? Math.round(Math.max(s.ttrLateH, s.ttoLateH)) : '', t.url].map(esc).join(';'))
+    }
+    const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `chamados-em-aberto-${ymd(new Date(now))}.csv`
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }
+
+  const th = (key: OpenSort, label: string) => (
+    <th className="left" aria-sort={sort.key === key ? (sort.desc ? 'descending' : 'ascending') : undefined}>
+      <button type="button" className="cl-sort" onClick={() => sortBy(key)}>{label}{sort.key === key ? (sort.desc ? ' ▾' : ' ▴') : ''}</button>
+    </th>
+  )
+  const COLS = 9
+
+  return (
+    <Card title={`${items.length} chamado(s) em aberto · ${totalBad} com SLA estourado`} hint="Fila atual (Novo, Em atendimento e Pendente), agrupada por cliente. SLA estourado = prazo de solução ou de atendimento vencido; pendentes com prazo vencido aparecem como pausados (o ITSM pausa o prazo). Clique no cabeçalho para ordenar.">
+      <div className="cl-open-bar">
+        <div className="seg" role="group" aria-label="Quais chamados">
+          <button type="button" className={!onlyBad ? 'on' : ''} aria-pressed={!onlyBad} onClick={() => setOnlyBad(false)}>Todos ({items.length})</button>
+          <button type="button" className={onlyBad ? 'on' : ''} aria-pressed={onlyBad} onClick={() => setOnlyBad(true)}>Só SLA estourado ({totalBad})</button>
+        </div>
+        <button type="button" className="cl-btn" onClick={() => setClosed(new Set())}>Expandir todos</button>
+        <button type="button" className="cl-btn" onClick={() => setClosed(new Set(groups.map(g => g.entity)))}>Recolher todos</button>
+        <button type="button" className="cl-btn" onClick={exportCsv} disabled={!groups.length}>Exportar CSV</button>
+      </div>
+      {!groups.length ? <p className="empty">{onlyBad ? 'Nenhum chamado com SLA estourado. 👍' : 'Nenhum chamado em aberto.'}</p> : (
+        <div className="table-wrap cl-open-wrap">
+          <table className="grid pf-table cl-open">
+            <thead><tr>
+              {th('id', 'Ticket')}{th('title', 'Título')}{th('status', 'Status')}{th('tech', 'Técnico(s) atribuído(s)')}
+              {th('opened', 'Abertura')}{th('updated', 'Última atualização')}{th('tto', 'Atendimento')}{th('ttr', 'Solução')}{th('sla', 'SLA')}
+            </tr></thead>
+            <tbody>
+              {groups.map(g => {
+                const open = !closed.has(g.entity)
+                return (
+                  <Fragment key={g.entity}>
+                    <tr className="cl-open-group" onClick={() => toggle(g.entity)}>
+                      <th colSpan={COLS} className="left">
+                        <button type="button" className="link" aria-expanded={open} onClick={e => { e.stopPropagation(); toggle(g.entity) }}>{open ? '▾' : '▸'} {shortEntity(g.entity)}</button>
+                        <span className="cl-open-count">{g.all.length} em aberto</span>
+                        {g.bad > 0 && <span className="pill crit">{g.bad} SLA estourado</span>}
+                        {g.paused > 0 && <span className="pill">{g.paused} pausado(s)</span>}
+                        <button type="button" className="cl-btn cl-open-det" onClick={e => { e.stopPropagation(); onPick(g.entity) }}>ver detalhe</button>
+                      </th>
+                    </tr>
+                    {open && g.shown.map(({ r, s }) => {
+                      const t = r.t
+                      return (
+                        <tr key={t.id} className={s.bad ? 'cl-open-bad' : ''}>
+                          <td className="left"><Tk r={r} /></td>
+                          <td className="left tr-wrap cl-title" title={`${t.category ?? ''}${t.requesterIds.length ? ` · requerente: ${who(t.requesterIds)}` : ''}`}>{t.title}</td>
+                          <td className="left">{t.statusLabel}</td>
+                          <td className="left tr-wrap">{t.techIds.length ? who(t.techIds) : <span className="cl-bad">sem técnico</span>}</td>
+                          <td className="left">{formatDate(t.openedAtUtc)}</td>
+                          <td className="left">{formatDate(t.updatedAtUtc)}<small className={`cl-since${r.stale ? ' cl-bad' : ''}`}>{since(t.updatedAtUtc)}</small></td>
+                          <td className="left">{t.ttoDueUtc ? formatDate(t.ttoDueUtc) : <span className="muted">—</span>}</td>
+                          <td className="left">{t.ttrDueUtc ? formatDate(t.ttrDueUtc) : <span className="muted">—</span>}</td>
+                          <td className="left"><SlaChips s={s} /></td>
+                        </tr>
+                      )
+                    })}
+                  </Fragment>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+function SlaChips({ s }: { s: OpenSla }) {
+  const out: ReactNode[] = []
+  if (s.ttr === 'estourado') out.push(<span key="ttr" className="cl-sla bad">⚠ Solução estourada há {formatDuration(s.ttrLateH)}</span>)
+  if (s.tto === 'estourado') out.push(<span key="tto" className="cl-sla bad">⚠ Atendimento {s.ttoLateH ? `estourado há ${formatDuration(s.ttoLateH)}` : 'assumido fora do prazo'}</span>)
+  if (s.ttr === 'pausado' || s.tto === 'pausado') out.push(<span key="p" className="cl-sla paused">⏸ Pausado (pendente) · prazo vencido</span>)
+  if (!out.length) out.push(s.ttr === 'sem' && (s.tto === 'sem' || s.tto === 'cumprido')
+    ? <span key="s" className="cl-sla none">Sem SLA de solução</span>
+    : <span key="ok" className="cl-sla ok">✓ No prazo</span>)
+  return <span className="cl-slas">{out}</span>
 }
 
 function Tk({ r }: { r: Row }) {
