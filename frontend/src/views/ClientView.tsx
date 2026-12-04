@@ -4,6 +4,7 @@ import { apiUrl, formatDate, formatDuration } from '../format'
 import { NO_ENTITY, shortEntity } from '../entity'
 import { Card, HBars, TipBox } from './vizKit'
 import { addDays, fmtDay, TipCtx, tipProps, ymd, type Tip } from './vizCore'
+import { exportCsv as saveCsv, exportXlsx, type Cell } from '../exportTable'
 
 /* ---------- parâmetros ---------- */
 const DAYS = [7, 15, 30, 60, 90] as const
@@ -65,6 +66,16 @@ interface ClientStat {
   score: number; level: 'crit' | 'warn' | 'ok'; parts: [string, number][]
 }
 
+/* ---------- barras do gráfico de entrada × saída ---------- */
+type DayKind = 'opened' | 'solved' | 'cancelled'
+type DayPoint = { day: string } & Record<DayKind, number>
+const KINDS: DayKind[] = ['opened', 'solved', 'cancelled']
+const DAY_KIND: Record<DayKind, string> = { opened: 'Abertos', solved: 'Resolvidos', cancelled: 'Cancelados' }
+/** Dia em que o ticket entra em cada barra. É a mesma regra para o gráfico e para a lista. */
+const barDay = (r: Row, k: DayKind) => (k === 'opened'
+  ? (r.t.inOpened ? dayOf(r.t.openedAtUtc) : null)
+  : r.t.inSolved && r.cancelled === (k === 'cancelled') ? dayOf(r.t.solvedAtUtc) : null)
+
 type SortKey = 'score' | 'entity' | 'overdue' | 'backlog' | 'opened' | 'resolved' | 'net' | 'resp' | 'respPct' | 'stale' | 'unassigned' | 'reopened' | 'dups' | 'cancelled'
 type ListKey = 'overdue' | 'stale' | 'unassigned' | 'opened' | 'resolved' | 'cancelled' | 'reopened' | 'dups' | 'recurring'
 
@@ -82,6 +93,7 @@ export default function ClientView({ filter, entitySel, techSel }: Props) {
   const [limit, setLimit] = useState(15)
   const [picked, setPicked] = useState<string | null>(null)
   const [list, setList] = useState<ListKey>('overdue')
+  const [dayPick, setDayPick] = useState<{ day: string; kind: DayKind } | null>(null)
   const detailRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => { try { localStorage.setItem('cli.days', String(days)); localStorage.setItem('cli.age', String(ageDays)); localStorage.setItem('cli.stale', String(staleDays)) } catch { /* sem storage */ } }, [days, ageDays, staleDays])
@@ -175,13 +187,10 @@ export default function ClientView({ filter, entitySel, techSel }: Props) {
   // entrada × saída por dia
   const daily = useMemo(() => {
     if (!rep) return []
-    const pts: { day: string; opened: number; solved: number; cancelled: number }[] = []
+    const pts: DayPoint[] = []
     for (let d = rep.from; d <= rep.to; d = addDays(d, 1)) pts.push({ day: d, opened: 0, solved: 0, cancelled: 0 })
     const idx = new Map(pts.map((p, i) => [p.day, i]))
-    for (const r of rows) {
-      if (r.t.inOpened) { const i = idx.get(dayOf(r.t.openedAtUtc) ?? ''); if (i !== undefined) pts[i]!.opened++ }
-      if (r.t.inSolved) { const i = idx.get(dayOf(r.t.solvedAtUtc) ?? ''); if (i !== undefined) { if (r.cancelled) pts[i]!.cancelled++; else pts[i]!.solved++ } }
-    }
+    for (const r of rows) for (const k of KINDS) { const i = idx.get(barDay(r, k) ?? ''); if (i !== undefined) pts[i]![k]++ }
     return pts
   }, [rep, rows])
 
@@ -261,8 +270,11 @@ export default function ClientView({ filter, entitySel, techSel }: Props) {
 
           {/* ---------- 1. visão geral ---------- */}
           <h3 className="pf-sec"><span>1</span>Visão geral — todos os clientes</h3>
-          <Card title="Entrada × saída por dia" hint="Tickets abertos e resolvidos (sem cancelados) em cada dia. Saída menor que a entrada por vários dias = fila crescendo.">
-            <PairCols points={daily} />
+          <Card title="Entrada × saída por dia" hint="Tickets abertos e resolvidos (sem cancelados) em cada dia. Saída menor que a entrada por vários dias = fila crescendo. Clique numa barra para ver os tickets.">
+            <PairCols points={daily} picked={dayPick} onPick={(day, kind) => setDayPick(p => (p?.day === day && p.kind === kind ? null : { day, kind }))} />
+            {dayPick && daily.some(p => p.day === dayPick.day) && (
+              <DayList rows={rows} pick={dayPick} setKind={kind => setDayPick(p => p && { ...p, kind })} onClose={() => setDayPick(null)} who={who} />
+            )}
           </Card>
 
           <Card title="Clientes que pedem atenção" hint="Ordenado pelo índice de risco. Clique no cabeçalho para ordenar e na linha para abrir o detalhe do cliente.">
@@ -434,33 +446,105 @@ function Risk({ c }: { c: ClientStat }) {
   )
 }
 
-/** Colunas pareadas: abertos × resolvidos por dia (cancelados ficam só na dica). */
-function PairCols({ points }: { points: { day: string; opened: number; solved: number; cancelled: number }[] }) {
+const wd = (d: string) => ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'][new Date(d + 'T12:00').getDay()]
+
+/** Colunas pareadas: abertos × resolvidos por dia (cancelados ficam na dica e na lista). Cada barra abre a lista dos tickets. */
+function PairCols({ points, picked, onPick }: { points: DayPoint[]; picked: { day: string; kind: DayKind } | null; onPick: (day: string, kind: DayKind) => void }) {
   const setTip = useContext(TipCtx)
   const max = Math.max(1, ...points.map(p => Math.max(p.opened, p.solved)))
   const nice = max <= 4 ? max : Math.ceil(max / 4) * 4
   const every = Math.max(1, Math.ceil(points.length / 15))
+  const labels = points.length <= 31                       // com 60 ou 90 dias os números não cabem: ficam só na dica
   const tin = points.reduce((s, p) => s + p.opened, 0), tout = points.reduce((s, p) => s + p.solved, 0)
-  const wd = (d: string) => ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'][new Date(d + 'T12:00').getDay()]
+  const bar = (p: DayPoint, kind: 'opened' | 'solved') => {
+    const n = p[kind], on = picked?.day === p.day && picked.kind === kind
+    return (
+      <button type="button" className={`cl-col${on ? ' on' : ''}`} disabled={!n} aria-pressed={on}
+        aria-label={`${DAY_KIND[kind]} em ${fmtDay(p.day)}: ${n}. Ver os tickets`} onClick={() => onPick(p.day, kind)}>
+        {labels && n > 0 && <small className="cl-n" style={{ bottom: `${(n / nice) * 100}%` }}>{n}</small>}
+        <span className={`cl-bar ${kind === 'opened' ? 'in' : 'out'}`} style={{ height: `${(n / nice) * 100}%` }} />
+      </button>
+    )
+  }
   return (
-    <>
+    <div className="cl-pairs">
       <div className="cl-legend" aria-hidden><span><i className="cl-bar in" />Abertos ({tin})</span><span><i className="cl-bar out" />Resolvidos ({tout})</span></div>
       <div className="pf-cols">
         <div className="pf-cols-y" aria-hidden>{[nice, nice / 2, 0].map(v => <span key={v}>{Number.isInteger(v) ? v : v.toFixed(1)}</span>)}</div>
         <div className="pf-cols-body">
-          <div className="pf-cols-plot" role="img" aria-label={`${tin} abertos e ${tout} resolvidos no período`}>
+          <div className="pf-cols-plot" role="group" aria-label={`${tin} abertos e ${tout} resolvidos no período`}>
             <i className="pf-grid-line" style={{ bottom: '50%' }} /><i className="pf-grid-line" style={{ bottom: '100%' }} />
             {points.map(p => (
-              <div key={p.day} className="cl-day" {...tipProps(setTip, () => <><b>{wd(p.day)} {fmtDay(p.day)}</b><br />Abertos: {p.opened}<br />Resolvidos: {p.solved}{p.cancelled ? <><br />Cancelados: {p.cancelled}</> : null}<br />Saldo do dia: {p.opened - p.solved - p.cancelled > 0 ? '+' : ''}{p.opened - p.solved - p.cancelled}</>)}>
-                <span className="cl-bar in" style={{ height: `${(p.opened / nice) * 100}%` }} />
-                <span className="cl-bar out" style={{ height: `${(p.solved / nice) * 100}%` }} />
+              <div key={p.day} className={`cl-day${picked?.day === p.day ? ' on' : ''}`} {...tipProps(setTip, () => <><b>{wd(p.day)} {fmtDay(p.day)}</b><br />Abertos: {p.opened}<br />Resolvidos: {p.solved}{p.cancelled ? <><br />Cancelados: {p.cancelled}</> : null}<br />Saldo do dia: {p.opened - p.solved - p.cancelled > 0 ? '+' : ''}{p.opened - p.solved - p.cancelled}<br /><small>Clique na barra para ver os tickets</small></>)}>
+                {bar(p, 'opened')}{bar(p, 'solved')}
               </div>
             ))}
           </div>
           <div className="pf-cols-x" aria-hidden>{points.map((p, i) => <span key={p.day}>{i % every === 0 ? p.day.slice(8) + '/' + p.day.slice(5, 7) : ''}</span>)}</div>
         </div>
       </div>
-    </>
+    </div>
+  )
+}
+
+/** Tickets da barra clicada, com o status atual de cada um e exportação em CSV e XLSX. */
+function DayList({ rows, pick, setKind, onClose, who }: { rows: Row[]; pick: { day: string; kind: DayKind }; setKind: (k: DayKind) => void; onClose: () => void; who: (ids: number[]) => string }) {
+  const { day, kind } = pick
+  const counts = useMemo(() => Object.fromEntries(KINDS.map(k => [k, rows.filter(r => barDay(r, k) === day).length])) as Record<DayKind, number>, [rows, day])
+  const list = useMemo(() => {
+    const at = (r: Row) => ms(kind === 'opened' ? r.t.openedAtUtc : r.t.solvedAtUtc) ?? 0
+    return rows.filter(r => barDay(r, kind) === day).sort((a, b) => at(a) - at(b))
+  }, [rows, day, kind])
+  const byStatus = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const r of list) m.set(r.t.statusLabel, (m.get(r.t.statusLabel) ?? 0) + 1)
+    return [...m.entries()].sort((a, b) => b[1] - a[1])
+  }, [list])
+  const stillOpen = list.filter(r => r.t.inBacklog).length
+  const title = `${DAY_KIND[kind]} em ${fmtDay(day)}`
+
+  const head = ['Ticket', 'Cliente', 'Título', 'Status atual', 'Técnico(s)', 'Requerente', 'Categoria', 'Abertura', 'Solução', ...(kind === 'cancelled' ? ['Motivo do cancelamento'] : []), 'Link']
+  const data = (): Cell[][] => list.map(r => [r.t.id, shortEntity(r.entity), r.t.title, r.t.statusLabel, r.t.techIds.length ? who(r.t.techIds) : 'sem técnico', who(r.t.requesterIds),
+    r.t.category ?? '', formatDate(r.t.openedAtUtc), r.t.solvedAtUtc ? formatDate(r.t.solvedAtUtc) : '', ...(kind === 'cancelled' ? [r.t.cancel ? CANCEL_LABEL[r.t.cancel] : ''] : []), r.t.url])
+  const file = `${DAY_KIND[kind].toLowerCase()}-${day}`
+
+  return (
+    <div className="cl-daylist" role="region" aria-label={title}>
+      <div className="cl-open-bar">
+        <b className="cl-daylist-title">{title} · {list.length} ticket(s)</b>
+        <div className="seg" role="group" aria-label="Qual barra">
+          {KINDS.map(k => <button key={k} type="button" className={kind === k ? 'on' : ''} aria-pressed={kind === k} onClick={() => setKind(k)}>{DAY_KIND[k]} ({counts[k]})</button>)}
+        </div>
+        <span className="cl-daylist-actions">
+          <button type="button" className="cl-btn" onClick={() => saveCsv(file, head, data())} disabled={!list.length}>Exportar CSV</button>
+          <button type="button" className="cl-btn" onClick={() => void exportXlsx(file, title, head, data())} disabled={!list.length}>Exportar XLSX</button>
+          <button type="button" className="cl-btn" onClick={onClose} aria-label="Fechar a lista">Fechar ✕</button>
+        </span>
+      </div>
+      {!list.length ? <p className="empty">Nenhum ticket nesta barra.</p> : <>
+        <p className="cl-daylist-sum">Status atual: {byStatus.map(([s, n]) => `${n} ${s}`).join(' · ')}{kind === 'opened' && <> — <b>{stillOpen}</b> ainda na fila</>}</p>
+        <div className="table-wrap">
+          <table className="grid pf-table cl-tks">
+            <thead><tr><th className="left">Ticket</th><th className="left">Cliente</th><th className="left">Título</th><th className="left">Status atual</th><th className="left">Técnico(s)</th><th className="left">Requerente</th><th className="left">Abertura</th><th className="left">{kind === 'cancelled' ? 'Cancelado em' : 'Solução'}</th>{kind === 'cancelled' && <th className="left">Motivo</th>}</tr></thead>
+            <tbody>
+              {list.map(r => (
+                <tr key={r.t.id}>
+                  <td className="left"><Tk r={r} /></td>
+                  <td className="left" title={r.entity}>{shortEntity(r.entity)}</td>
+                  <td className="left tr-wrap cl-title" title={r.t.category ?? ''}>{r.t.title}</td>
+                  <td className="left">{r.t.inBacklog ? <b>{r.t.statusLabel}</b> : r.t.statusLabel}</td>
+                  <td className="left tr-wrap">{r.t.techIds.length ? who(r.t.techIds) : <span className="cl-bad">sem técnico</span>}</td>
+                  <td className="left">{who(r.t.requesterIds)}</td>
+                  <td className="left">{formatDate(r.t.openedAtUtc)}</td>
+                  <td className="left">{r.t.solvedAtUtc ? formatDate(r.t.solvedAtUtc) : <span className="muted">—</span>}</td>
+                  {kind === 'cancelled' && <td className="left">{r.t.cancel ? CANCEL_LABEL[r.t.cancel] : '—'}</td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </>}
+    </div>
   )
 }
 

@@ -573,6 +573,22 @@ td.tr-cell:hover { outline: 2px solid var(--viz-qty); outline-offset: -1px; }
 .cl-day:hover { background: var(--surface-2); }
 .cl-day .cl-bar { width: min(10px, 42%); border-radius: 4px 4px 0 0; }
 .cl-bar.in { background: var(--viz-tto); } .cl-bar.out { background: var(--viz-ttr); }
+/* barras clicáveis com o número em cima */
+.cl-pairs .pf-cols { padding-top: 16px; }
+.cl-day.on { background: var(--surface-2); }
+.cl-col { position: relative; height: 100%; width: min(12px, 46%); padding: 0; border: 0; background: none; display: flex; align-items: flex-end; justify-content: center; cursor: pointer; font: inherit; }
+.cl-col:disabled { cursor: default; }
+.cl-col .cl-bar { width: 100%; display: block; border-radius: 4px 4px 0 0; }
+.cl-col:not(:disabled):hover .cl-bar { filter: brightness(1.15); }
+.cl-col.on .cl-bar { outline: 2px solid var(--text); outline-offset: 1px; }
+.cl-col:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; border-radius: 3px; }
+.cl-n { position: absolute; left: 50%; transform: translateX(-50%); margin-bottom: 2px; font-size: 10px; line-height: 1; color: var(--muted); font-variant-numeric: tabular-nums; pointer-events: none; white-space: nowrap; }
+.cl-col.on .cl-n { color: var(--text); font-weight: 700; }
+/* lista da barra clicada */
+.cl-daylist { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.cl-daylist-title { font-size: 14px; }
+.cl-daylist-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.cl-daylist-sum { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
 .cl-sort { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
 .cl-sort:hover { color: var(--text); }
 .cl-sum tbody tr { cursor: pointer; }
